@@ -20,6 +20,7 @@
 
 mod application;
 mod config;
+mod datetime;
 mod db;
 mod import_export;
 mod window;

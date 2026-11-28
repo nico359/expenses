@@ -25,6 +25,7 @@ use gtk::{gio, glib};
 
 use std::cell::{OnceCell, RefCell};
 
+use crate::datetime::{is_valid_date, parse_expense_datetime};
 use crate::db::Database;
 
 mod imp {
@@ -215,40 +216,11 @@ impl ExpensesWindow {
             }
         }
 
-        // Connect row selection
-        imp.account_list.connect_row_selected(glib::clone!(
-            #[weak(rename_to = window)]
-            self,
-            move |_, row| {
-                if let Some(row) = row {
-                    let account_id = row.widget_name().parse::<i64>().unwrap_or(0);
-                    if account_id != 0 {
-                        *window.imp().current_account_id.borrow_mut() = account_id;
-                        let accounts = window.db().get_accounts().unwrap_or_default();
-                        if let Some(account) = accounts.iter().find(|a| a.id == account_id) {
-                            window.db().set_setting("current_account", &account.name).ok();
-                            // Update content page title
-                            window.imp().content_page.set_title(&account.name);
-                        }
-                        window.imp().navigation_split_view.set_show_content(true);
-                        window.refresh_expenses();
-                    }
-                }
-            }
-        ));
-
-        // Connect add account button
-        imp.add_account_button.connect_clicked(glib::clone!(
-            #[weak(rename_to = window)]
-            self,
-            move |_| {
-                window.show_add_account_dialog();
-            }
-        ));
-
-        // Set initial content page title
+        // Set initial content page title and make sure the stored setting
+        // points at the account that was actually selected.
         if let Some(account) = accounts.get(selected_idx) {
             imp.content_page.set_title(&account.name);
+            self.db().set_setting("current_account", &account.name).ok();
         }
     }
 
@@ -276,11 +248,13 @@ impl ExpensesWindow {
             .css_classes(vec!["flat", "circular"])
             .valign(gtk::Align::Center)
             .build();
+        let account_id = account.id;
+        let account_name = account.name.clone();
         delete_btn.connect_clicked(glib::clone!(
             #[weak(rename_to = window)]
             self,
             move |_| {
-                window.on_delete_account();
+                window.on_delete_account(account_id, &account_name);
             }
         ));
 
@@ -301,6 +275,15 @@ impl ExpensesWindow {
             .build();
         row.set_widget_name(&account.id.to_string());
         row
+    }
+
+    fn show_error_message(&self, heading: &str, body: &str) {
+        let dialog = adw::AlertDialog::builder()
+            .heading(heading)
+            .body(body)
+            .build();
+        dialog.add_response("ok", "OK");
+        dialog.present(Some(self));
     }
 
     fn show_add_account_dialog(&self) {
@@ -324,20 +307,25 @@ impl ExpensesWindow {
             move |response| {
                 if response == "create" {
                     let name = entry.text().trim().to_string();
-                    if !name.is_empty() {
-                        if let Ok(id) = window.db().add_account(&name) {
-                            *window.imp().current_account_id.borrow_mut() = id;
-                            window.db().set_setting("current_account", &name).ok();
-                            window.setup_accounts();
-                            window.refresh_expenses();
-                        }
+                    if name.is_empty() {
+                        window.show_error_message("Invalid account name", "Enter a name for the account.");
+                    } else if let Ok(id) = window.db().add_account(&name) {
+                        *window.imp().current_account_id.borrow_mut() = id;
+                        window.db().set_setting("current_account", &name).ok();
+                        window.setup_accounts();
+                        window.refresh_expenses();
+                    } else {
+                        window.show_error_message(
+                            "Could not create account",
+                            "An account with that name may already exist.",
+                        );
                     }
                 }
             }
         ));
     }
 
-    fn on_delete_account(&self) {
+    fn on_delete_account(&self, account_id: i64, account_name: &str) {
         let count = self.db().account_count().unwrap_or(1);
         if count <= 1 {
             let dialog = adw::AlertDialog::builder()
@@ -349,10 +337,12 @@ impl ExpensesWindow {
             return;
         }
 
-        let account_id = *self.imp().current_account_id.borrow();
         let dialog = adw::AlertDialog::builder()
             .heading("Delete Account?")
-            .body("This will permanently delete the account and all its expenses.")
+            .body(format!(
+                "This will permanently delete \"{}\" and all its expenses.",
+                account_name
+            ))
             .build();
         dialog.add_response("cancel", "Cancel");
         dialog.add_response("delete", "Delete");
@@ -364,7 +354,6 @@ impl ExpensesWindow {
             move |response| {
                 if response == "delete" {
                     window.db().delete_account(account_id).ok();
-                    *window.imp().current_account_id.borrow_mut() = 0;
                     window.setup_accounts();
                     window.refresh_expenses();
                 }
@@ -440,6 +429,38 @@ impl ExpensesWindow {
     }
 
     fn setup_signals(&self) {
+        // Connect row selection exactly once. setup_accounts() is called
+        // whenever the account list is rebuilt, so connecting there would add
+        // duplicate handlers on every add/delete.
+        self.imp().account_list.connect_row_selected(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_, row| {
+                if let Some(row) = row {
+                    let account_id = row.widget_name().parse::<i64>().unwrap_or(0);
+                    if account_id != 0 {
+                        *window.imp().current_account_id.borrow_mut() = account_id;
+                        let accounts = window.db().get_accounts().unwrap_or_default();
+                        if let Some(account) = accounts.iter().find(|a| a.id == account_id) {
+                            window.db().set_setting("current_account", &account.name).ok();
+                            // Update content page title
+                            window.imp().content_page.set_title(&account.name);
+                        }
+                        window.imp().navigation_split_view.set_show_content(true);
+                        window.refresh_expenses();
+                    }
+                }
+            }
+        ));
+
+        self.imp().add_account_button.connect_clicked(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_| {
+                window.show_add_account_dialog();
+            }
+        ));
+
         // On mobile (collapsed split view), clear the sidebar selection when the user navigates
         // back so that tapping the same account row again fires row-selected.
         self.imp().navigation_split_view.connect_notify_local(Some("show-content"), glib::clone!(
@@ -481,7 +502,10 @@ impl ExpensesWindow {
         let amount_text = self.imp().amount_entry.text().replace(',', ".");
         let amount: f64 = match amount_text.parse() {
             Ok(v) if v > 0.0 => v,
-            _ => return,
+            _ => {
+                self.show_error_message("Invalid amount", "Enter a positive amount, for example 12.50.");
+                return;
+            }
         };
 
         let payee = self.imp().payee_entry.text().trim().to_string();
@@ -733,7 +757,7 @@ impl ExpensesWindow {
                 move |_| { window.on_stop_recurring(&rec_id_clone); }
             ));
             btn_box.append(&stop_btn);
-        } else {
+        } else if !expense.is_opening_balance {
             // Make recurring
             let rec_btn = gtk::Button::builder()
                 .icon_name("view-refresh-symbolic")
@@ -843,7 +867,13 @@ impl ExpensesWindow {
                 let amount_text = amount_row.text().replace(',', ".");
                 let amount: f64 = match amount_text.parse() {
                     Ok(v) if v > 0.0 => v,
-                    _ => return,
+                    _ => {
+                        window.show_error_message(
+                            "Invalid amount",
+                            "Enter a positive amount, for example 12.50.",
+                        );
+                        return;
+                    }
                 };
 
                 let payee = payee_row.text().trim().to_string();
@@ -852,15 +882,12 @@ impl ExpensesWindow {
                 let time = time_row.text().trim().to_string();
                 let is_income = income_row.is_active();
 
-                // Validate date format
-                if date.len() != 10 || date.chars().nth(4) != Some('-') {
+                let Some(full_date) = parse_expense_datetime(&date, &time) else {
+                    window.show_error_message(
+                        "Invalid date or time",
+                        "Use YYYY-MM-DD for the date and HH:MM for the time.",
+                    );
                     return;
-                }
-
-                let full_date = if time.is_empty() {
-                    format!("{} 12:00", date)
-                } else {
-                    format!("{} {}", date, time)
                 };
 
                 // Update the expense
@@ -933,7 +960,7 @@ impl ExpensesWindow {
 
             loop {
                 next_date = Self::add_frequency(&next_date, &rec.frequency);
-                let next_date_str = &next_date[..10]; // "YYYY-MM-DD"
+                let next_date_str = next_date.get(..10).unwrap_or(&next_date); // "YYYY-MM-DD"
 
                 if next_date_str > today.as_str() { break; }
 
@@ -967,7 +994,8 @@ impl ExpensesWindow {
     }
 
     fn add_frequency(date_str: &str, frequency: &str) -> String {
-        let date = chrono::NaiveDate::parse_from_str(&date_str[..10], "%Y-%m-%d")
+        let date_part = date_str.get(..10).unwrap_or(date_str);
+        let date = chrono::NaiveDate::parse_from_str(date_part, "%Y-%m-%d")
             .unwrap_or_else(|_| chrono::Local::now().date_naive());
 
         // Handle "Xd" format (every X days)
@@ -1108,7 +1136,17 @@ impl ExpensesWindow {
                         }
                     };
                     let end_text = end_row.text().trim().to_string();
-                    let end_date = if end_text.is_empty() { None } else { Some(end_text) };
+                    let end_date = if end_text.is_empty() {
+                        None
+                    } else if is_valid_date(&end_text) {
+                        Some(end_text)
+                    } else {
+                        window.show_error_message(
+                            "Invalid end date",
+                            "Use YYYY-MM-DD, or leave the field empty.",
+                        );
+                        return;
+                    };
 
                     window.make_expense_recurring(expense_id, &freq, end_date.as_deref());
                 }
@@ -1123,11 +1161,36 @@ impl ExpensesWindow {
         let expense = expenses.iter().find(|e| e.id == expense_id);
 
         if let Some(expense) = expense {
+            if expense.is_opening_balance {
+                self.show_error_message(
+                    "Cannot make recurring",
+                    "Opening balances cannot be recurring transactions.",
+                );
+                return;
+            }
+
+            let Some(expense_date) = expense.date.get(..10) else {
+                self.show_error_message("Invalid date", "The transaction has no usable date.");
+                return;
+            };
+            if !is_valid_date(expense_date) {
+                self.show_error_message("Invalid date", "Fix the transaction date before making it recurring.");
+                return;
+            }
+            if let Some(end) = end_date {
+                if !is_valid_date(end) {
+                    self.show_error_message(
+                        "Invalid end date",
+                        "Use YYYY-MM-DD, or leave the end date empty.",
+                    );
+                    return;
+                }
+            }
+
             let rec_id = uuid::Uuid::new_v4().to_string();
             // Use the expense's own date as start_date and last_generated
             // so the recurring schedule is anchored to the original expense,
             // not to when the user happened to press "make recurring".
-            let expense_date = &expense.date[..10]; // "YYYY-MM-DD"
 
             self.db().add_recurring_expense(
                 &rec_id, expense.account_id, expense.amount, &expense.payee,
@@ -1246,7 +1309,17 @@ impl ExpensesWindow {
                         }
                     };
                     let end_text = end_row.text().trim().to_string();
-                    let end_date = if end_text.is_empty() { None } else { Some(end_text.as_str()) };
+                    let end_date = if end_text.is_empty() {
+                        None
+                    } else if is_valid_date(&end_text) {
+                        Some(end_text.as_str())
+                    } else {
+                        window.show_error_message(
+                            "Invalid end date",
+                            "Use YYYY-MM-DD, or leave the field empty.",
+                        );
+                        return;
+                    };
 
                     window.db().update_recurring_frequency(&rec_id, &freq, end_date).ok();
                     window.refresh_expenses();

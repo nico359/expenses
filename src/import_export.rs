@@ -23,9 +23,11 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 use rusqlite::{params, Connection};
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::Path;
 
+use crate::datetime::local_timestamp;
 use crate::db::Database;
 use crate::window::ExpensesWindow;
 
@@ -81,10 +83,13 @@ impl ExpensesWindow {
 
         match self.import_myexpenses_db(&backup_path) {
             Ok((accounts, expenses)) => {
-                self.db().replace_all_data(&accounts, &expenses).ok();
-                self.setup_accounts();
-                self.refresh_expenses();
-                self.show_info("Import Complete", "MyExpenses data imported successfully.");
+                if let Err(e) = self.db().replace_all_data(&accounts, &expenses) {
+                    self.show_error("Import Failed", &format!("Could not write data: {}", e));
+                } else {
+                    self.setup_accounts();
+                    self.refresh_expenses();
+                    self.show_info("Import Complete", "MyExpenses data imported successfully.");
+                }
             }
             Err(e) => {
                 self.show_error("Import Failed", &format!("Could not read database: {}", e));
@@ -125,7 +130,7 @@ impl ExpensesWindow {
 
         // Read accounts
         let mut stmt = conn.prepare(
-            "SELECT _id, label, opening_balance FROM accounts ORDER BY sort_key ASC"
+            "SELECT _id, label, COALESCE(opening_balance, 0) FROM accounts ORDER BY sort_key ASC"
         ).map_err(|e| e.to_string())?;
 
         let accounts_raw: Vec<(i64, String, i64)> = stmt.query_map([], |row| {
@@ -136,24 +141,39 @@ impl ExpensesWindow {
 
         let mut accounts = Vec::new();
         let mut account_id_map = std::collections::HashMap::new();
+        let mut used_names = HashSet::new();
         let mut expenses = Vec::new();
 
         for (i, (old_id, name, opening_balance_cents)) in accounts_raw.iter().enumerate() {
             let new_id = (i + 1) as i64;
             account_id_map.insert(*old_id, new_id);
-            accounts.push((name.clone(), i as i64));
 
-            // Add opening balance as special transaction
-            if *opening_balance_cents > 0 {
-                let amount = *opening_balance_cents as f64 / 100.0;
+            let base_name = name.trim();
+            let base_name = if base_name.is_empty() {
+                format!("Account {}", i + 1)
+            } else {
+                base_name.to_string()
+            };
+            let mut account_name = base_name.clone();
+            let mut suffix = 2;
+            while !used_names.insert(account_name.clone()) {
+                account_name = format!("{} ({})", base_name, suffix);
+                suffix += 1;
+            }
+            accounts.push((account_name, i as i64));
+
+            // Add opening balance as special transaction. Negative opening
+            // balances are valid (for example credit cards).
+            if *opening_balance_cents != 0 {
+                let amount = (*opening_balance_cents as f64 / 100.0).abs();
                 expenses.push((
                     new_id,
                     amount,
                     "Opening Balance".to_string(),
                     "Initial balance imported from database".to_string(),
                     "0000-01-01 00:00".to_string(),
-                    true,  // is_income
-                    true,  // is_opening_balance
+                    *opening_balance_cents > 0, // is_income
+                    true,                       // is_opening_balance
                 ));
             }
         }
@@ -188,12 +208,23 @@ impl ExpensesWindow {
             let amount_euros = (*amount_cents as f64 / 100.0).abs();
             let is_income = *amount_cents > 0;
 
-            let date_str = match chrono::DateTime::from_timestamp(*timestamp, 0) {
+            // Newer MyExpenses versions have used millisecond timestamps.
+            let timestamp = if *timestamp > 100_000_000_000 {
+                *timestamp / 1000
+            } else {
+                *timestamp
+            };
+            let date_str = match chrono::DateTime::from_timestamp(timestamp, 0) {
                 Some(dt) => dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string(),
                 None => chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
             };
 
-            let payee = payee_name.as_deref().unwrap_or("").trim().to_string();
+            let payee = payee_name.as_deref().unwrap_or("").trim();
+            let payee = if payee == "__NULL__" {
+                String::new()
+            } else {
+                payee.to_string()
+            };
             let note = comment.as_deref().unwrap_or("").to_string();
 
             expenses.push((
@@ -373,10 +404,9 @@ impl ExpensesWindow {
     fn date_str_to_timestamp(date_str: &str) -> i64 {
         // Try "YYYY-MM-DD HH:MM" first, then "YYYY-MM-DD"
         if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(date_str, "%Y-%m-%d %H:%M") {
-            dt.and_local_timezone(chrono::Local).unwrap().timestamp()
+            local_timestamp(dt)
         } else if let Ok(d) = chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
-            d.and_hms_opt(0, 0, 0).unwrap()
-                .and_local_timezone(chrono::Local).unwrap().timestamp()
+            local_timestamp(d.and_hms_opt(0, 0, 0).expect("midnight is always valid"))
         } else {
             chrono::Local::now().timestamp()
         }

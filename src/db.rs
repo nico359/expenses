@@ -18,6 +18,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+use crate::datetime::repair_legacy_datetime;
+
 use rusqlite::{params, Connection, OptionalExtension, Result};
 use std::path::PathBuf;
 
@@ -137,6 +139,35 @@ impl Database {
             self.conn.execute(
                 "INSERT INTO accounts (name, sort_order) VALUES ('Personal', 0)", []
             )?;
+        }
+
+        self.repair_invalid_dates()?;
+
+        Ok(())
+    }
+
+    /// Fix malformed dates left behind by older versions of the app. Only
+    /// unambiguous repairs such as a swapped month/day are applied, and opening
+    /// balances (which intentionally use `0000-01-01`) are left untouched.
+    fn repair_invalid_dates(&self) -> Result<()> {
+        let rows: Vec<(i64, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, date FROM expenses WHERE is_opening_balance = 0"
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<Result<Vec<_>>>()?
+        };
+
+        for (id, value) in rows {
+            if let Some(repaired) = repair_legacy_datetime(&value) {
+                self.conn.execute(
+                    "UPDATE expenses SET date = ?1 WHERE id = ?2",
+                    params![repaired, id],
+                )?;
+                eprintln!("Expenses: repaired invalid date {:?} -> {:?}", value, repaired);
+            }
         }
 
         Ok(())
@@ -541,3 +572,54 @@ impl Database {
 }
 
 use gtk::glib;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_database() -> Database {
+        let db = Database {
+            conn: Connection::open_in_memory().unwrap(),
+        };
+        db.init().unwrap();
+        db
+    }
+
+    #[test]
+    fn repairs_swapped_expense_dates() {
+        let db = test_database();
+        db.conn.execute(
+            "INSERT INTO expenses (account_id, amount, payee, note, date, is_income, is_opening_balance) \
+             VALUES (1, 12.34, '', '', '2026-27-10 10:21', 0, 0)",
+            [],
+        ).unwrap();
+
+        db.repair_invalid_dates().unwrap();
+
+        let repaired: String = db.conn.query_row(
+            "SELECT date FROM expenses WHERE is_opening_balance = 0",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(repaired, "2026-10-27 10:21");
+    }
+
+    #[test]
+    fn leaves_opening_balance_dates_alone() {
+        let db = test_database();
+        db.conn.execute(
+            "INSERT INTO expenses (account_id, amount, payee, note, date, is_income, is_opening_balance) \
+             VALUES (1, 54.15, 'Opening Balance', '', '0000-01-01 00:00', 1, 1)",
+            [],
+        ).unwrap();
+
+        db.repair_invalid_dates().unwrap();
+
+        let date: String = db.conn.query_row(
+            "SELECT date FROM expenses WHERE is_opening_balance = 1",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(date, "0000-01-01 00:00");
+    }
+}
